@@ -1,0 +1,6 @@
+{
+  "name": "FinSight AI",
+  "description": "Intelligent personal finance platform for expense analytics, ML categorization, anomaly detection, spending predictions, and AI financial guidance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
