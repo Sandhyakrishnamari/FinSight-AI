@@ -2,9 +2,20 @@ import React, { useEffect, useState } from 'react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
   AlertTriangle,
   Bell,
   CheckCheck,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileText,
   Plus,
@@ -15,10 +26,12 @@ import {
 import { authFetch } from '../lib/firebase';
 import { formatCurrency, formatCurrencyExact, formatDateShort, formatMonthLabel } from '../lib/format';
 import type {
+  AnnualReportData,
   BudgetItem,
   CategoryItem,
   CurrencyCode,
   NotificationItem,
+  SavingsContributionItem,
   SavingsGoalItem,
   TransactionItem,
   UserProfile,
@@ -224,8 +237,24 @@ export const BudgetsView: React.FC<{
 };
 
 // ============================================================================
-// Savings Goals View
+// Savings Goals View (with Contribution Ledger & Pace Insights)
 // ============================================================================
+
+function computeMonthlyPace(goal: SavingsGoalItem): { remaining: number; monthsLeft: number; monthlyRequired: number } {
+  const remaining = Math.max(0, goal.targetAmount - goal.currentAmount);
+  const now = new Date();
+  const target = new Date(goal.deadline);
+  if (Number.isNaN(target.getTime())) {
+    return { remaining, monthsLeft: 1, monthlyRequired: remaining };
+  }
+  const diffDays = Math.max(1, Math.ceil((target.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
+  const monthsLeft = Math.max(1, Math.ceil(diffDays / 30));
+  return {
+    remaining,
+    monthsLeft,
+    monthlyRequired: remaining / monthsLeft,
+  };
+}
 
 export const SavingsGoalsView: React.FC<{
   currency: CurrencyCode;
@@ -239,6 +268,11 @@ export const SavingsGoalsView: React.FC<{
   const [deadline, setDeadline] = useState('');
   const [category, setCategory] = useState('General');
   const [saving, setSaving] = useState(false);
+
+  const [customAmounts, setCustomAmounts] = useState<Record<number, string>>({});
+  const [customNotes, setCustomNotes] = useState<Record<number, string>>({});
+  const [expandedGoalId, setExpandedGoalId] = useState<number | null>(null);
+  const [contributionsMap, setContributionsMap] = useState<Record<number, SavingsContributionItem[]>>({});
 
   const load = async () => {
     setLoading(true);
@@ -254,6 +288,23 @@ export const SavingsGoalsView: React.FC<{
   useEffect(() => {
     load();
   }, []);
+
+  const loadContributions = async (goalId: number) => {
+    const res = await authFetch(`/api/goals/${goalId}/contributions`);
+    const json = await res.json();
+    if (res.ok) {
+      setContributionsMap((prev) => ({ ...prev, [goalId]: json.contributions || [] }));
+    }
+  };
+
+  const toggleHistory = async (goalId: number) => {
+    if (expandedGoalId === goalId) {
+      setExpandedGoalId(null);
+      return;
+    }
+    setExpandedGoalId(goalId);
+    await loadContributions(goalId);
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -282,13 +333,21 @@ export const SavingsGoalsView: React.FC<{
     }
   };
 
-  const addContribution = async (goal: SavingsGoalItem, delta: number) => {
-    await authFetch(`/api/goals/${goal.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ currentAmount: goal.currentAmount + delta }),
+  const addContribution = async (goalId: number, amount: number, note = '') => {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    const res = await authFetch(`/api/goals/${goalId}/contributions`, {
+      method: 'POST',
+      body: JSON.stringify({ amount, note }),
     });
-    onDataChanged();
-    await load();
+    if (res.ok) {
+      setCustomAmounts((prev) => ({ ...prev, [goalId]: '' }));
+      setCustomNotes((prev) => ({ ...prev, [goalId]: '' }));
+      onDataChanged();
+      await load();
+      if (expandedGoalId === goalId) {
+        await loadContributions(goalId);
+      }
+    }
   };
 
   const handleDelete = async (id: number) => {
@@ -304,7 +363,7 @@ export const SavingsGoalsView: React.FC<{
           Savings Goals
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Track target milestones, deadlines, and automated completion alerts
+          Track target milestones, record contributions, and monitor required monthly saving pace
         </p>
       </div>
 
@@ -385,6 +444,10 @@ export const SavingsGoalsView: React.FC<{
           {goals.map((g) => {
             const pct = g.targetAmount > 0 ? Math.min(100, (g.currentAmount / g.targetAmount) * 100) : 0;
             const completed = g.status === 'completed' || pct >= 100;
+            const pace = computeMonthlyPace(g);
+            const isExpanded = expandedGoalId === g.id;
+            const history = contributionsMap[g.id] || [];
+
             return (
               <div
                 key={g.id}
@@ -424,22 +487,90 @@ export const SavingsGoalsView: React.FC<{
                       {pct.toFixed(1)}%
                     </span>
                   </div>
+                  {!completed && (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Pace insight: save <span className="font-mono font-semibold text-[#101828] dark:text-slate-200">{formatCurrency(pace.monthlyRequired, currency)}/mo</span> over {pace.monthsLeft} month(s) to reach target.
+                    </p>
+                  )}
                 </div>
 
                 {!completed && (
-                  <div className="flex items-center gap-2 pt-1">
-                    {[1000, 5000].map((inc) => (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {[1000, 5000].map((inc) => (
+                        <button
+                          key={inc}
+                          type="button"
+                          onClick={() => addContribution(g.id, inc, 'Quick deposit')}
+                          className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                        >
+                          + {formatCurrency(inc, currency)}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min="1"
+                        placeholder="Custom amount"
+                        value={customAmounts[g.id] || ''}
+                        onChange={(e) =>
+                          setCustomAmounts((prev) => ({ ...prev, [g.id]: e.target.value }))
+                        }
+                        className="w-32 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#101828] dark:text-white"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Note (optional)"
+                        value={customNotes[g.id] || ''}
+                        onChange={(e) =>
+                          setCustomNotes((prev) => ({ ...prev, [g.id]: e.target.value }))
+                        }
+                        className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#101828] dark:text-white"
+                      />
                       <button
-                        key={inc}
                         type="button"
-                        onClick={() => addContribution(g, inc)}
-                        className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                        onClick={() =>
+                          addContribution(g.id, Number(customAmounts[g.id] || 0), customNotes[g.id] || '')
+                        }
+                        className="px-3 py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-blue-700 text-white rounded-lg cursor-pointer"
                       >
-                        + {formatCurrency(inc, currency)}
+                        Add
                       </button>
-                    ))}
+                    </div>
                   </div>
                 )}
+
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => toggleHistory(g.id)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-[#101828] dark:hover:text-white cursor-pointer"
+                  >
+                    {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    <span>Contribution History</span>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="mt-2 space-y-1.5 max-h-36 overflow-y-auto text-xs">
+                      {history.length === 0 ? (
+                        <p className="text-slate-400">No deposits recorded yet.</p>
+                      ) : (
+                        history.map((c) => (
+                          <div key={c.id} className="flex items-center justify-between py-1">
+                            <span className="text-slate-600 dark:text-slate-300">
+                              {c.note || 'Contribution'} · {new Date(c.contributedAt).toLocaleDateString()}
+                            </span>
+                            <span className="font-mono font-semibold text-[#16A34A]">
+                              +{formatCurrency(c.amount, currency)}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -450,7 +581,7 @@ export const SavingsGoalsView: React.FC<{
 };
 
 // ============================================================================
-// Monthly Reports View (with PDF & CSV export + Gemini Summary)
+// Monthly & Annual Reports View (with PDF & CSV export + Gemini Summary)
 // ============================================================================
 
 interface MonthlyReportData {
@@ -477,8 +608,11 @@ interface MonthlyReportData {
 }
 
 export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) => {
+  const [reportMode, setReportMode] = useState<'monthly' | 'annual'>('monthly');
   const [month, setMonth] = useState(new Date().toISOString().slice(0, 7));
-  const [report, setReport] = useState<MonthlyReportData | null>(null);
+  const [year, setYear] = useState(String(new Date().getFullYear()));
+  const [monthlyReport, setMonthlyReport] = useState<MonthlyReportData | null>(null);
+  const [annualReport, setAnnualReport] = useState<AnnualReportData | null>(null);
   const [loading, setLoading] = useState(true);
   const [generatingAi, setGeneratingAi] = useState(false);
 
@@ -486,9 +620,15 @@ export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) 
     if (includeAi) setGeneratingAi(true);
     else setLoading(true);
     try {
-      const res = await authFetch(`/api/reports/monthly?month=${month}&includeAi=${includeAi}`);
-      const json = await res.json();
-      if (res.ok) setReport(json.report);
+      if (reportMode === 'monthly') {
+        const res = await authFetch(`/api/reports/monthly?month=${month}&includeAi=${includeAi}`);
+        const json = await res.json();
+        if (res.ok) setMonthlyReport(json.report);
+      } else {
+        const res = await authFetch(`/api/reports/annual?year=${year}&includeAi=${includeAi}`);
+        const json = await res.json();
+        if (res.ok) setAnnualReport(json.report);
+      }
     } finally {
       setLoading(false);
       setGeneratingAi(false);
@@ -497,14 +637,16 @@ export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) 
 
   useEffect(() => {
     loadReport(false);
-  }, [month]);
+  }, [reportMode, month, year]);
+
+  const activeReport = reportMode === 'monthly' ? monthlyReport : annualReport;
 
   const exportCsv = () => {
-    if (!report) return;
+    if (!activeReport) return;
     const headers = ['Date', 'Description', 'Type', 'Category', 'Payment Method', 'Amount', 'Unusual'];
     const lines = [
       headers.join(','),
-      ...report.transactions.map((t) =>
+      ...activeReport.transactions.map((t) =>
         [
           t.date,
           `"${t.description.replace(/"/g, '""')}"`,
@@ -520,66 +662,107 @@ export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `FinSight_Report_${report.month}.csv`;
+    a.download =
+      reportMode === 'monthly'
+        ? `FinSight_Monthly_Report_${month}.csv`
+        : `FinSight_Annual_Report_${year}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
   const exportPdf = () => {
-    if (!report) return;
+    if (!activeReport) return;
     const doc = new jsPDF();
     doc.setFontSize(18);
-    doc.text(`FinSight AI — Monthly Financial Report (${formatMonthLabel(report.month)})`, 14, 20);
+    const title =
+      reportMode === 'monthly'
+        ? `FinSight AI — Monthly Report (${formatMonthLabel(month)})`
+        : `FinSight AI — Annual Financial Report (${year})`;
+    doc.text(title, 14, 20);
     doc.setFontSize(10);
     doc.text(
-      `Income: ${formatCurrencyExact(report.totalIncome, currency)}  |  Expenses: ${formatCurrencyExact(report.totalExpenses, currency)}  |  Savings: ${formatCurrencyExact(report.totalSavings, currency)}`,
+      `Income: ${formatCurrencyExact(activeReport.totalIncome, currency)}  |  Expenses: ${formatCurrencyExact(activeReport.totalExpenses, currency)}  |  Savings: ${formatCurrencyExact(activeReport.totalSavings, currency)}`,
       14,
       30,
     );
 
-    if (report.aiSummary) {
+    if (activeReport.aiSummary) {
       doc.setFontSize(11);
       doc.text('AI Financial Summary:', 14, 42);
       doc.setFontSize(9);
-      const split = doc.splitTextToSize(report.aiSummary, 180);
+      const split = doc.splitTextToSize(activeReport.aiSummary, 180);
       doc.text(split, 14, 48);
     }
 
     autoTable(doc, {
-      startY: report.aiSummary ? 95 : 40,
+      startY: activeReport.aiSummary ? 95 : 40,
       head: [['Category', 'Amount', 'Share %']],
-      body: report.categoryBreakdown.map((c) => [
+      body: activeReport.categoryBreakdown.map((c) => [
         c.category,
         formatCurrencyExact(c.amount, currency),
         `${c.sharePct}%`,
       ]),
     });
 
-    doc.save(`FinSight_Report_${report.month}.pdf`);
+    doc.save(
+      reportMode === 'monthly'
+        ? `FinSight_Monthly_Report_${month}.pdf`
+        : `FinSight_Annual_Report_${year}.pdf`,
+    );
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h2 className="font-display text-xl font-bold text-[#101828] dark:text-white">
-            Monthly Financial Reports
+            Financial Statements & Reports
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Generate AI executive summaries and export verified PDF or CSV statements
+            Generate Monthly or Annual AI executive summaries and export verified PDF or CSV statements
           </p>
         </div>
+
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            type="month"
-            value={month}
-            onChange={(e) => setMonth(e.target.value)}
-            className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[#101828] dark:text-white"
-          />
+          <div className="inline-flex p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+            {(['monthly', 'annual'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setReportMode(m)}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md capitalize cursor-pointer ${
+                  reportMode === m
+                    ? 'bg-white dark:bg-slate-800 text-[#101828] dark:text-white shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+
+          {reportMode === 'monthly' ? (
+            <input
+              type="month"
+              value={month}
+              onChange={(e) => setMonth(e.target.value)}
+              className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[#101828] dark:text-white"
+            />
+          ) : (
+            <input
+              type="number"
+              min="2000"
+              max="2099"
+              value={year}
+              onChange={(e) => setYear(e.target.value)}
+              className="w-24 px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[#101828] dark:text-white"
+            />
+          )}
+
           <button
             type="button"
             onClick={exportCsv}
-            disabled={!report}
+            disabled={!activeReport}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[#101828] dark:text-white rounded-lg cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
@@ -588,7 +771,7 @@ export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) 
           <button
             type="button"
             onClick={exportPdf}
-            disabled={!report}
+            disabled={!activeReport}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-blue-700 text-white rounded-lg cursor-pointer"
           >
             <FileText className="w-3.5 h-3.5" />
@@ -597,51 +780,90 @@ export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) 
         </div>
       </div>
 
-      {loading || !report ? (
-        <p className="text-sm text-slate-500">Generating monthly statement...</p>
+      {loading || !activeReport ? (
+        <p className="text-sm text-slate-500">Generating financial statement...</p>
       ) : (
         <>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <p className="text-xs text-slate-500">Total Income</p>
               <p className="font-mono text-xl font-bold text-[#101828] dark:text-white mt-1 tabular-nums">
-                {formatCurrency(report.totalIncome, currency)}
+                {formatCurrency(activeReport.totalIncome, currency)}
               </p>
             </div>
             <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <p className="text-xs text-slate-500">Total Expenditure</p>
               <p className="font-mono text-xl font-bold text-[#101828] dark:text-white mt-1 tabular-nums">
-                {formatCurrency(report.totalExpenses, currency)}
+                {formatCurrency(activeReport.totalExpenses, currency)}
               </p>
-              <p className="text-xs text-slate-400 mt-1">
-                {report.monthOverMonthChangePct >= 0 ? '+' : ''}
-                {report.monthOverMonthChangePct}% vs {formatMonthLabel(report.prevMonth)}
-              </p>
+              {reportMode === 'monthly' && monthlyReport && (
+                <p className="text-xs text-slate-400 mt-1">
+                  {monthlyReport.monthOverMonthChangePct >= 0 ? '+' : ''}
+                  {monthlyReport.monthOverMonthChangePct}% vs {formatMonthLabel(monthlyReport.prevMonth)}
+                </p>
+              )}
+              {reportMode === 'annual' && annualReport?.peakSpendingMonth && (
+                <p className="text-xs text-slate-400 mt-1">
+                  Peak: {formatMonthLabel(annualReport.peakSpendingMonth.month)}
+                </p>
+              )}
             </div>
             <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-              <p className="text-xs text-slate-500">Total Savings</p>
+              <p className="text-xs text-slate-500">Net Savings</p>
               <p className="font-mono text-xl font-bold text-[#16A34A] mt-1 tabular-nums">
-                {formatCurrency(report.totalSavings, currency)}
+                {formatCurrency(activeReport.totalSavings, currency)}
               </p>
+              {reportMode === 'annual' && annualReport && (
+                <p className="text-xs text-slate-400 mt-1 font-mono">
+                  Savings rate: {annualReport.savingsRatePct}%
+                </p>
+              )}
             </div>
             <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <p className="text-xs text-slate-500">Highest Category</p>
               <p className="font-display text-base font-bold text-[#101828] dark:text-white mt-1">
-                {report.highestCategory ? report.highestCategory.category : 'None'}
+                {activeReport.highestCategory ? activeReport.highestCategory.category : 'None'}
               </p>
-              {report.highestCategory && (
+              {activeReport.highestCategory && (
                 <p className="text-xs font-mono text-slate-400 mt-1">
-                  {formatCurrency(report.highestCategory.amount, currency)} ({report.highestCategory.sharePct}%)
+                  {formatCurrency(activeReport.highestCategory.amount, currency)} ({activeReport.highestCategory.sharePct}%)
                 </p>
               )}
             </div>
           </div>
 
+          {reportMode === 'annual' && annualReport && (
+            <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <h3 className="font-display text-base font-semibold text-[#101828] dark:text-white mb-4">
+                12-Month Cash Flow Breakdown ({year})
+              </h3>
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={annualReport.monthlySeries}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" opacity={0.4} />
+                    <XAxis dataKey="month" tickFormatter={formatMonthLabel} tick={{ fontSize: 12, fill: '#64748B' }} />
+                    <YAxis tick={{ fontSize: 12, fill: '#64748B' }} />
+                    <Tooltip
+                      formatter={(v) => formatCurrency(Number(v ?? 0), currency)}
+                      labelFormatter={(l) => formatMonthLabel(String(l))}
+                    />
+                    <Bar dataKey="income" name="Income" fill="#16A34A" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="expenses" name="Expenses" fill="#2563EB" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          )}
+
           <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
             <div className="flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 text-[#2563EB] text-sm font-semibold">
                 <Sparkles className="w-4 h-4" />
-                <span>AI-Generated Monthly Financial Summary</span>
+                <span>
+                  {reportMode === 'monthly'
+                    ? 'AI-Generated Monthly Financial Summary'
+                    : `AI-Generated Annual Executive Summary (${year})`}
+                </span>
               </div>
               <button
                 type="button"
@@ -652,13 +874,14 @@ export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) 
                 {generatingAi ? 'Generating Summary...' : 'Generate AI Summary'}
               </button>
             </div>
-            {report.aiSummary ? (
+            {activeReport.aiSummary ? (
               <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-wrap">
-                {report.aiSummary}
+                {activeReport.aiSummary}
               </p>
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Click "Generate AI Summary" to create a grounded Gemini executive summary for {formatMonthLabel(report.month)} (included in PDF exports).
+                Click "Generate AI Summary" to create a grounded Gemini executive summary for{' '}
+                {reportMode === 'monthly' ? formatMonthLabel(month) : year} (included in PDF exports).
               </p>
             )}
           </div>
@@ -668,11 +891,13 @@ export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) 
               <h3 className="font-display text-base font-semibold text-[#101828] dark:text-white mb-4">
                 Category Breakdown
               </h3>
-              {report.categoryBreakdown.length === 0 ? (
-                <p className="text-xs text-slate-400">No expenses recorded in {formatMonthLabel(report.month)}.</p>
+              {activeReport.categoryBreakdown.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  No expenses recorded for {reportMode === 'monthly' ? formatMonthLabel(month) : year}.
+                </p>
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                  {report.categoryBreakdown.map((c) => (
+                  {activeReport.categoryBreakdown.map((c) => (
                     <div key={c.category} className="py-2.5 flex items-center justify-between">
                       <span className="font-medium text-[#101828] dark:text-slate-200">{c.category}</span>
                       <span className="font-mono tabular-nums">
@@ -686,13 +911,13 @@ export const ReportsView: React.FC<{ currency: CurrencyCode }> = ({ currency }) 
 
             <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <h3 className="font-display text-base font-semibold text-[#101828] dark:text-white mb-4">
-                Unusual Transactions ({report.unusualTransactions.length})
+                Unusual Transactions ({activeReport.unusualTransactions.length})
               </h3>
-              {report.unusualTransactions.length === 0 ? (
-                <p className="text-xs text-slate-400">No anomalous transactions flagged this month.</p>
+              {activeReport.unusualTransactions.length === 0 ? (
+                <p className="text-xs text-slate-400">No anomalous transactions flagged in this period.</p>
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                  {report.unusualTransactions.map((u) => (
+                  {activeReport.unusualTransactions.map((u) => (
                     <div key={u.id} className="py-2.5 flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />

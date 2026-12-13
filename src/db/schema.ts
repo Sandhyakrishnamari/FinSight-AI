@@ -67,6 +67,7 @@ export const transactions = pgTable(
     date: text('date').notNull(), // YYYY-MM-DD
     paymentMethod: text('payment_method').notNull().default('UPI'),
     notes: text('notes').notNull().default(''),
+    isDemo: boolean('is_demo').notNull().default(false),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
@@ -106,10 +107,43 @@ export const savingsGoals = pgTable(
     deadline: text('deadline').notNull(), // YYYY-MM-DD
     category: text('category').notNull().default('General'),
     status: text('status').notNull().default('active'), // 'active' | 'completed'
+    isDemo: boolean('is_demo').notNull().default(false),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
   (table) => [index('savings_goals_profile_idx').on(table.profileId)],
+);
+
+export const savingsContributions = pgTable(
+  'savings_contributions',
+  {
+    id: serial('id').primaryKey(),
+    goalId: integer('goal_id')
+      .references(() => savingsGoals.id, { onDelete: 'cascade' })
+      .notNull(),
+    profileId: integer('profile_id')
+      .references(() => profiles.id, { onDelete: 'cascade' })
+      .notNull(),
+    amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+    note: text('note').notNull().default(''),
+    contributedAt: timestamp('contributed_at').defaultNow().notNull(),
+  },
+  (table) => [index('savings_contributions_goal_idx').on(table.goalId)],
+);
+
+export const userPreferences = pgTable(
+  'user_preferences',
+  {
+    id: serial('id').primaryKey(),
+    profileId: integer('profile_id')
+      .references(() => profiles.id, { onDelete: 'cascade' })
+      .notNull()
+      .unique(),
+    defaultPeriod: text('default_period').notNull().default('this_month'),
+    demoModeEnabled: boolean('demo_mode_enabled').notNull().default(false),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [index('user_preferences_profile_idx').on(table.profileId)],
 );
 
 export const financialInsights = pgTable(

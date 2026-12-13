@@ -7,8 +7,10 @@ import { db } from './src/db/index.ts';
 import { mlTrainingSamples } from './src/db/schema.ts';
 import { and, eq } from 'drizzle-orm';
 import {
+  addGoalContribution,
   appendChatMessage,
   bulkImportTransactions,
+  clearDemoDataForUser,
   createCategory,
   createGoal,
   createOrGetChatSession,
@@ -16,19 +18,24 @@ import {
   deleteBudget,
   deleteGoal,
   deleteTransaction,
+  DuplicateTransactionError,
   getBudgetsForProfile,
   getChatMessages,
   getChatSessionsForProfile,
   getClassifierForProfile,
   getFullMlAnalysis,
+  getGoalContributions,
   getGoalsForProfile,
   getNotificationsForProfile,
+  getOrCreatePreferences,
   getOrCreateProfile,
   getTransactionsForProfile,
   getUserCategories,
   markNotificationRead,
+  retrainAndEvaluateClassifier,
   seedSampleDatasetForUser,
   updateGoal,
+  updatePreferences,
   updateProfile,
   updateTransaction,
   upsertBudget,
@@ -36,11 +43,20 @@ import {
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { createRateLimiter } from './src/middleware/rateLimit.ts';
 import {
+  bulkImportSchema,
+  categoryCreateSchema,
+  goalContributionSchema,
+  goalCreateSchema,
+  profileUpdateSchema,
+  txCreateSchema,
+} from './src/lib/validation.ts';
+import {
   analyzeSpendingClusters,
   forecastExpenses,
   type SimpleTx,
 } from './src/ml/engine.ts';
 import {
+  generateAnnualReportNarrative,
   generateFinancialAssistantReply,
   generateMonthlyReportNarrative,
   type FinancialContextSnapshot,
@@ -104,20 +120,14 @@ async function resolveProfile(req: AuthRequest) {
 app.get('/api/profile', requireAuth, async (req: AuthRequest, res) => {
   try {
     const profile = await resolveProfile(req);
-    const cats = await getUserCategories(profile.id);
-    res.json({ profile, categories: cats });
+    const [cats, preferences] = await Promise.all([
+      getUserCategories(profile.id),
+      getOrCreatePreferences(profile.id),
+    ]);
+    res.json({ profile, categories: cats, preferences });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load profile' });
   }
-});
-
-const profileUpdateSchema = z.object({
-  fullName: z.string().min(1).max(120).optional(),
-  currency: z.enum(['INR', 'USD', 'EUR', 'GBP', 'SGD']).optional(),
-  monthlyIncomeTarget: z.coerce.number().min(0).max(100000000).optional(),
-  themePreference: z.enum(['light', 'dark']).optional(),
-  emailAlerts: z.boolean().optional(),
-  anomalyAlerts: z.boolean().optional(),
 });
 
 app.patch('/api/profile', requireAuth, async (req: AuthRequest, res) => {
@@ -128,23 +138,21 @@ app.patch('/api/profile', requireAuth, async (req: AuthRequest, res) => {
       return;
     }
     const profile = await resolveProfile(req);
+    const { defaultPeriod, ...profilePatch } = parsed.data;
     const updated = await updateProfile(profile.id, {
-      ...parsed.data,
+      ...profilePatch,
       monthlyIncomeTarget:
-        parsed.data.monthlyIncomeTarget !== undefined
-          ? parsed.data.monthlyIncomeTarget.toFixed(2)
+        profilePatch.monthlyIncomeTarget !== undefined
+          ? profilePatch.monthlyIncomeTarget.toFixed(2)
           : undefined,
     });
-    res.json({ profile: updated });
+    const preferences = defaultPeriod
+      ? await updatePreferences(profile.id, { defaultPeriod })
+      : await getOrCreatePreferences(profile.id);
+    res.json({ profile: updated, preferences });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to update profile' });
   }
-});
-
-const categoryCreateSchema = z.object({
-  name: z.string().min(1).max(50),
-  type: z.enum(['expense', 'income']),
-  color: z.string().regex(/^#[0-9A-Fa-f]{6}$/).default('#2563EB'),
 });
 
 app.post('/api/categories', requireAuth, async (req: AuthRequest, res) => {
@@ -169,7 +177,8 @@ app.post('/api/categories', requireAuth, async (req: AuthRequest, res) => {
 app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res) => {
   try {
     const profile = await resolveProfile(req);
-    const period = typeof req.query.period === 'string' ? req.query.period : 'this_month';
+    const prefs = await getOrCreatePreferences(profile.id);
+    const period = typeof req.query.period === 'string' ? req.query.period : prefs.defaultPeriod || 'this_month';
     const customStart = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
     const customEnd = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
 
@@ -294,6 +303,7 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res) => {
         : 100;
 
     res.json({
+      demoMode: prefs.demoModeEnabled,
       period: { key: period, startDate, endDate },
       metrics: {
         totalIncome: Number(totalIncome.toFixed(2)),
@@ -353,16 +363,6 @@ app.get('/api/transactions', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-const txCreateSchema = z.object({
-  description: z.string().min(1).max(200),
-  amount: z.coerce.number().positive().max(100000000),
-  type: z.enum(['expense', 'income']),
-  category: z.string().max(60).optional(),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  paymentMethod: z.string().min(1).max(40).default('UPI'),
-  notes: z.string().max(500).optional(),
-});
-
 app.post('/api/transactions', requireAuth, async (req: AuthRequest, res) => {
   try {
     const parsed = txCreateSchema.safeParse(req.body);
@@ -374,25 +374,12 @@ app.post('/api/transactions', requireAuth, async (req: AuthRequest, res) => {
     const created = await createTransaction(profile.id, parsed.data);
     res.status(201).json({ transaction: { ...created, amount: Number(created.amount) } });
   } catch (error) {
+    if (error instanceof DuplicateTransactionError) {
+      res.status(409).json({ error: error.message, code: 'DUPLICATE_TRANSACTION' });
+      return;
+    }
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to save transaction' });
   }
-});
-
-const bulkImportSchema = z.object({
-  rows: z
-    .array(
-      z.object({
-        description: z.string().min(1).max(200),
-        amount: z.coerce.number().positive().max(100000000),
-        type: z.enum(['expense', 'income']).default('expense'),
-        category: z.string().max(60).optional(),
-        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-        paymentMethod: z.string().max(40).optional(),
-        notes: z.string().max(500).optional(),
-      }),
-    )
-    .min(1)
-    .max(500),
 });
 
 app.post('/api/transactions/import', requireAuth, async (req: AuthRequest, res) => {
@@ -403,8 +390,8 @@ app.post('/api/transactions/import', requireAuth, async (req: AuthRequest, res) 
       return;
     }
     const profile = await resolveProfile(req);
-    const inserted = await bulkImportTransactions(profile.id, parsed.data.rows);
-    res.status(201).json({ importedCount: inserted.length });
+    const { inserted, skippedDuplicates } = await bulkImportTransactions(profile.id, parsed.data.rows);
+    res.status(201).json({ importedCount: inserted.length, skippedDuplicates });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to import transactions' });
   }
@@ -518,6 +505,16 @@ app.post('/api/ml/training-samples', requireAuth, async (req: AuthRequest, res) 
   }
 });
 
+app.post('/api/ml/retrain', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const profile = await resolveProfile(req);
+    const result = await retrainAndEvaluateClassifier(profile.id);
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to retrain classifier' });
+  }
+});
+
 app.delete('/api/ml/training-samples/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
@@ -602,14 +599,7 @@ app.get('/api/goals', requireAuth, async (req: AuthRequest, res) => {
 
 app.post('/api/goals', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const schema = z.object({
-      title: z.string().min(1).max(120),
-      targetAmount: z.coerce.number().positive().max(100000000),
-      currentAmount: z.coerce.number().min(0).max(100000000).default(0),
-      deadline: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-      category: z.string().min(1).max(50).default('General'),
-    });
-    const parsed = schema.safeParse(req.body);
+    const parsed = goalCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid savings goal data' });
       return;
@@ -619,6 +609,49 @@ app.post('/api/goals', requireAuth, async (req: AuthRequest, res) => {
     res.status(201).json({ goal });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to create goal' });
+  }
+});
+
+app.get('/api/goals/:id/contributions', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid goal ID' });
+      return;
+    }
+    const profile = await resolveProfile(req);
+    const contributions = await getGoalContributions(profile.id, id);
+    if (contributions === null) {
+      res.status(404).json({ error: 'Savings goal not found' });
+      return;
+    }
+    res.json({ contributions });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load contributions' });
+  }
+});
+
+app.post('/api/goals/:id/contributions', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid goal ID' });
+      return;
+    }
+    const parsed = goalContributionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Contribution amount must be positive' });
+      return;
+    }
+    const profile = await resolveProfile(req);
+    const result = await addGoalContribution(profile.id, id, parsed.data.amount, parsed.data.note);
+    if (!result) {
+      res.status(404).json({ error: 'Savings goal not found' });
+      return;
+    }
+    res.status(201).json(result);
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to add contribution' });
   }
 });
 
@@ -771,6 +804,109 @@ app.get('/api/reports/monthly', requireAuth, async (req: AuthRequest, res) => {
     });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to generate report' });
+  }
+});
+
+app.get('/api/reports/annual', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const profile = await resolveProfile(req);
+    const year =
+      typeof req.query.year === 'string' && /^\d{4}$/.test(req.query.year)
+        ? req.query.year
+        : String(new Date().getFullYear());
+    const includeAi = req.query.includeAi === 'true';
+
+    const allTxs = await getTransactionsForProfile(profile.id);
+    const yearTxs = allTxs.filter((t) => t.date.startsWith(`${year}-`));
+
+    const monthlySeries = Array.from({ length: 12 }, (_, idx) => {
+      const mKey = `${year}-${String(idx + 1).padStart(2, '0')}`;
+      const mTxs = yearTxs.filter((t) => t.date.startsWith(mKey));
+      const income = mTxs.filter((t) => t.type === 'income').reduce((s, t) => s + Number(t.amount), 0);
+      const expenses = mTxs.filter((t) => t.type === 'expense').reduce((s, t) => s + Number(t.amount), 0);
+      return {
+        month: mKey,
+        income: Number(income.toFixed(2)),
+        expenses: Number(expenses.toFixed(2)),
+        savings: Number((income - expenses).toFixed(2)),
+      };
+    });
+
+    const totalIncome = monthlySeries.reduce((s, m) => s + m.income, 0);
+    const totalExpenses = monthlySeries.reduce((s, m) => s + m.expenses, 0);
+    const totalSavings = totalIncome - totalExpenses;
+    const savingsRatePct = totalIncome > 0 ? Number(((totalSavings / totalIncome) * 100).toFixed(1)) : 0;
+
+    const catMap = new Map<string, number>();
+    for (const t of yearTxs.filter((x) => x.type === 'expense')) {
+      catMap.set(t.category, (catMap.get(t.category) ?? 0) + Number(t.amount));
+    }
+    const categoryBreakdown = Array.from(catMap.entries())
+      .map(([category, amount]) => ({
+        category,
+        amount: Number(amount.toFixed(2)),
+        sharePct: totalExpenses > 0 ? Number(((amount / totalExpenses) * 100).toFixed(1)) : 0,
+      }))
+      .sort((a, b) => b.amount - a.amount);
+
+    const activeMonths = monthlySeries.filter((m) => m.expenses > 0);
+    const peakSpendingMonth =
+      activeMonths.length > 0
+        ? [...activeMonths].sort((a, b) => b.expenses - a.expenses)[0]
+        : null;
+
+    const anomalies = yearTxs
+      .filter((t) => t.isAnomaly)
+      .map((t) => ({
+        id: t.id,
+        description: t.description,
+        amount: Number(t.amount),
+        category: t.category,
+        date: t.date,
+        anomalyScore: t.anomalyScore,
+        anomalyReason: t.anomalyReason,
+      }));
+
+    let aiSummary = '';
+    if (includeAi) {
+      if (yearTxs.length === 0) {
+        aiSummary = `No transactions were recorded in ${year}. Add or import transactions to generate an AI annual financial summary.`;
+      } else {
+        aiSummary = await generateAnnualReportNarrative({
+          year,
+          currency: profile.currency,
+          income: Number(totalIncome.toFixed(2)),
+          expenses: Number(totalExpenses.toFixed(2)),
+          savings: Number(totalSavings.toFixed(2)),
+          topCategories: categoryBreakdown.slice(0, 5).map((c) => ({
+            category: c.category,
+            amount: c.amount,
+          })),
+          peakMonth: peakSpendingMonth?.month ?? null,
+          anomaliesCount: anomalies.length,
+        });
+      }
+    }
+
+    res.json({
+      report: {
+        year,
+        currency: profile.currency,
+        totalIncome: Number(totalIncome.toFixed(2)),
+        totalExpenses: Number(totalExpenses.toFixed(2)),
+        totalSavings: Number(totalSavings.toFixed(2)),
+        savingsRatePct,
+        highestCategory: categoryBreakdown[0] ?? null,
+        peakSpendingMonth,
+        monthlySeries,
+        categoryBreakdown,
+        unusualTransactions: anomalies,
+        transactions: yearTxs.map((t) => ({ ...t, amount: Number(t.amount) })),
+        aiSummary,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to generate annual report' });
   }
 });
 
@@ -965,6 +1101,16 @@ app.post('/api/demo-seed', requireAuth, async (req: AuthRequest, res) => {
     res.json(result);
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load sample dataset' });
+  }
+});
+
+app.post('/api/demo/clear', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const profile = await resolveProfile(req);
+    const result = await clearDemoDataForUser(profile.id);
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to exit demo mode' });
   }
 });
 

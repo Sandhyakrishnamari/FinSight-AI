@@ -9,9 +9,11 @@ import {
   mlTrainingSamples,
   notifications,
   profiles,
+  savingsContributions,
   savingsGoals,
   spendingPredictions,
   transactions,
+  userPreferences,
 } from './schema.ts';
 import {
   analyzeSpendingClusters,
@@ -35,14 +37,23 @@ export const DEFAULT_CATEGORIES = [
   { name: 'Travel', type: 'expense', color: '#14B8A6' },
   { name: 'Education', type: 'expense', color: '#6366F1' },
   { name: 'Investments', type: 'expense', color: '#16A34A' },
+  { name: 'Other', type: 'expense', color: '#64748B' },
   { name: 'Salary', type: 'income', color: '#16A34A' },
   { name: 'Freelance', type: 'income', color: '#059669' },
   { name: 'Dividends', type: 'income', color: '#0D9488' },
   { name: 'Other Income', type: 'income', color: '#2563EB' },
 ];
 
-function dbError(message: string, error: unknown): never {
-  console.error(message, error);
+export class DuplicateTransactionError extends Error {
+  constructor(message = 'A matching transaction with the same date, description, and amount already exists.') {
+    super(message);
+    this.name = 'DuplicateTransactionError';
+  }
+}
+
+function dbError(context: string, error: unknown): never {
+  const safeMsg = error instanceof Error ? error.message : 'Unknown database error';
+  console.error(context, safeMsg);
   throw new Error('Database operation failed. Please try again.', { cause: error });
 }
 
@@ -91,7 +102,6 @@ export async function getOrCreateProfile(
 
     const profile = inserted[0];
 
-    // Seed default categories for this profile if none exist
     const existingCats = await db
       .select()
       .from(categories)
@@ -110,9 +120,58 @@ export async function getOrCreateProfile(
       );
     }
 
+    await getOrCreatePreferences(profile.id);
     return profile;
   } catch (error) {
     dbError('getOrCreateProfile failed:', error);
+  }
+}
+
+export async function getOrCreatePreferences(profileId: number) {
+  try {
+    const existing = await db
+      .select()
+      .from(userPreferences)
+      .where(eq(userPreferences.profileId, profileId))
+      .limit(1);
+    if (existing[0]) return existing[0];
+
+    const [created] = await db
+      .insert(userPreferences)
+      .values({
+        profileId,
+        defaultPeriod: 'this_month',
+        demoModeEnabled: false,
+      })
+      .onConflictDoNothing()
+      .returning();
+
+    if (created) return created;
+    const [reloaded] = await db
+      .select()
+      .from(userPreferences)
+      .where(eq(userPreferences.profileId, profileId))
+      .limit(1);
+    return reloaded;
+  } catch (error) {
+    dbError('getOrCreatePreferences failed:', error);
+  }
+}
+
+export async function updatePreferences(
+  profileId: number,
+  patch: { defaultPeriod?: string; demoModeEnabled?: boolean },
+) {
+  try {
+    await getOrCreatePreferences(profileId);
+    const [updated] = await db
+      .update(userPreferences)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(eq(userPreferences.profileId, profileId))
+      .returning();
+    return updated;
+  } catch (error) {
+    dbError('updatePreferences failed:', error);
   }
 }
 
@@ -141,11 +200,28 @@ export async function updateProfile(
 
 export async function getUserCategories(profileId: number) {
   try {
-    return await db
+    const rows = await db
       .select()
       .from(categories)
       .where(or(eq(categories.profileId, profileId), isNull(categories.profileId)))
       .orderBy(categories.type, categories.name);
+
+    const hasOther = rows.some((c) => c.name === 'Other' && c.type === 'expense');
+    if (!hasOther) {
+      const [inserted] = await db
+        .insert(categories)
+        .values({
+          profileId,
+          name: 'Other',
+          type: 'expense',
+          color: '#64748B',
+          isDefault: true,
+        })
+        .returning();
+      if (inserted) return [...rows, inserted];
+    }
+
+    return rows;
   } catch (error) {
     dbError('getUserCategories failed:', error);
   }
@@ -198,6 +274,34 @@ export async function getClassifierForProfile(profileId: number) {
   }
 }
 
+export async function retrainAndEvaluateClassifier(profileId: number) {
+  try {
+    const { samples, userSamples } = await getClassifierForProfile(profileId);
+    const evaluation = evaluateClassifier(samples);
+
+    await db.insert(financialInsights).values({
+      profileId,
+      insightType: 'classifier_eval',
+      title: `Classifier Retrained (${evaluation.totalSamples} samples)`,
+      summary: `TF-IDF + Multinomial Naive Bayes 5-fold CV accuracy ${(evaluation.accuracy * 100).toFixed(1)}% (Macro-F1 ${(evaluation.macroF1 * 100).toFixed(1)}%).`,
+      severity: evaluation.accuracy >= 0.8 ? 'positive' : 'info',
+      metadata: {
+        accuracy: evaluation.accuracy,
+        macroF1: evaluation.macroF1,
+        userSamplesCount: userSamples.length,
+      },
+    });
+
+    return {
+      evaluation,
+      userSamplesCount: userSamples.length,
+      retrainedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    dbError('retrainAndEvaluateClassifier failed:', error);
+  }
+}
+
 export async function getTransactionsForProfile(
   profileId: number,
   filters?: {
@@ -210,7 +314,11 @@ export async function getTransactionsForProfile(
   },
 ) {
   try {
-    const conditions = [eq(transactions.profileId, profileId)];
+    const prefs = await getOrCreatePreferences(profileId);
+    const conditions = [
+      eq(transactions.profileId, profileId),
+      eq(transactions.isDemo, prefs.demoModeEnabled),
+    ];
     if (filters?.startDate) conditions.push(gte(transactions.date, filters.startDate));
     if (filters?.endDate) conditions.push(lte(transactions.date, filters.endDate));
     if (filters?.category && filters.category !== 'all') {
@@ -246,12 +354,18 @@ export async function getTransactionsForProfile(
   }
 }
 
-export async function recomputeAnomaliesAndAlerts(profileId: number, notifyNew = true) {
+export async function recomputeAnomaliesAndAlerts(
+  profileId: number,
+  notifyNew = true,
+  isDemoScope?: boolean,
+) {
   try {
+    const prefs = await getOrCreatePreferences(profileId);
+    const activeDemoScope = isDemoScope ?? prefs.demoModeEnabled;
     const allRows = await db
       .select()
       .from(transactions)
-      .where(eq(transactions.profileId, profileId));
+      .where(and(eq(transactions.profileId, profileId), eq(transactions.isDemo, activeDemoScope)));
 
     const simple: SimpleTx[] = allRows.map((r) => ({
       id: r.id,
@@ -299,6 +413,10 @@ export async function recomputeAnomaliesAndAlerts(profileId: number, notifyNew =
   }
 }
 
+function buildDuplicateSignature(date: string, amount: number, description: string, type: string): string {
+  return `${date}|${amount.toFixed(2)}|${type}|${description.trim().toLowerCase()}`;
+}
+
 export async function createTransaction(
   profileId: number,
   input: {
@@ -309,13 +427,40 @@ export async function createTransaction(
     date: string;
     paymentMethod: string;
     notes?: string;
+    allowDuplicate?: boolean;
   },
 ) {
   try {
+    const prefs = await getOrCreatePreferences(profileId);
+    const cleanDesc = input.description.trim();
+
+    if (!input.allowDuplicate) {
+      const sameDayTxs = await db
+        .select()
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.profileId, profileId),
+            eq(transactions.date, input.date),
+            eq(transactions.isDemo, prefs.demoModeEnabled),
+          ),
+        );
+      const targetSig = buildDuplicateSignature(input.date, input.amount, cleanDesc, input.type);
+      const duplicate = sameDayTxs.find(
+        (t) =>
+          buildDuplicateSignature(t.date, Number(t.amount), t.description, t.type) === targetSig,
+      );
+      if (duplicate) {
+        throw new DuplicateTransactionError(
+          `Duplicate detected: "${cleanDesc}" on ${input.date} already exists in your ledger.`,
+        );
+      }
+    }
+
     const { classifier } = await getClassifierForProfile(profileId);
     const userCats = await getUserCategories(profileId);
     const allowedCats = userCats.filter((c) => c.type === input.type).map((c) => c.name);
-    const pred = classifier.predict(input.description, input.type, allowedCats);
+    const pred = classifier.predict(cleanDesc, input.type, allowedCats);
 
     const chosenCategory = input.category?.trim() || pred.predictedCategory;
     const isManuallyCorrected =
@@ -325,7 +470,7 @@ export async function createTransaction(
       .insert(transactions)
       .values({
         profileId,
-        description: input.description.trim(),
+        description: cleanDesc,
         amount: input.amount.toFixed(2),
         type: input.type,
         category: chosenCategory,
@@ -335,20 +480,21 @@ export async function createTransaction(
         date: input.date,
         paymentMethod: input.paymentMethod,
         notes: input.notes?.trim() || '',
+        isDemo: prefs.demoModeEnabled,
       })
       .returning();
 
     if (isManuallyCorrected) {
       await db.insert(mlTrainingSamples).values({
         profileId,
-        description: input.description.trim(),
+        description: cleanDesc,
         category: chosenCategory,
         txType: input.type,
         source: 'user_correction',
       });
     }
 
-    await recomputeAnomaliesAndAlerts(profileId, true);
+    await recomputeAnomaliesAndAlerts(profileId, true, prefs.demoModeEnabled);
     await checkBudgetThresholds(profileId, input.date.slice(0, 7));
 
     const [fresh] = await db
@@ -358,6 +504,9 @@ export async function createTransaction(
 
     return fresh ?? created;
   } catch (error) {
+    if (error instanceof DuplicateTransactionError) {
+      throw error;
+    }
     dbError('createTransaction failed:', error);
   }
 }
@@ -373,21 +522,49 @@ export async function bulkImportTransactions(
     paymentMethod?: string;
     notes?: string;
   }>,
+  options?: { isDemo?: boolean },
 ) {
   try {
+    const prefs = await getOrCreatePreferences(profileId);
+    const targetDemo = options?.isDemo ?? prefs.demoModeEnabled;
+
+    const existingRows = await db
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.profileId, profileId), eq(transactions.isDemo, targetDemo)));
+
+    const seenSignatures = new Set(
+      existingRows.map((t) =>
+        buildDuplicateSignature(t.date, Number(t.amount), t.description, t.type),
+      ),
+    );
+
     const { classifier } = await getClassifierForProfile(profileId);
     const userCats = await getUserCategories(profileId);
     const expenseCats = userCats.filter((c) => c.type === 'expense').map((c) => c.name);
     const incomeCats = userCats.filter((c) => c.type === 'income').map((c) => c.name);
 
-    const toInsert = rows.map((row) => {
+    const toInsert: Array<typeof transactions.$inferInsert> = [];
+    let skippedDuplicates = 0;
+
+    for (const row of rows) {
+      const cleanAmt = Math.abs(row.amount);
+      const cleanDesc = row.description.trim();
+      const sig = buildDuplicateSignature(row.date, cleanAmt, cleanDesc, row.type);
+
+      if (seenSignatures.has(sig)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      seenSignatures.add(sig);
+
       const allowed = row.type === 'income' ? incomeCats : expenseCats;
-      const pred = classifier.predict(row.description, row.type, allowed);
+      const pred = classifier.predict(cleanDesc, row.type, allowed);
       const chosen = row.category?.trim() || pred.predictedCategory;
-      return {
+      toInsert.push({
         profileId,
-        description: row.description.trim(),
-        amount: Math.abs(row.amount).toFixed(2),
+        description: cleanDesc,
+        amount: cleanAmt.toFixed(2),
         type: row.type,
         category: chosen,
         predictedCategory: pred.predictedCategory,
@@ -396,12 +573,17 @@ export async function bulkImportTransactions(
         date: row.date,
         paymentMethod: row.paymentMethod?.trim() || 'Bank Transfer',
         notes: row.notes?.trim() || 'Imported via spreadsheet',
-      };
-    });
+        isDemo: targetDemo,
+      });
+    }
+
+    if (toInsert.length === 0) {
+      return { inserted: [], skippedDuplicates };
+    }
 
     const inserted = await db.insert(transactions).values(toInsert).returning();
-    await recomputeAnomaliesAndAlerts(profileId, true);
-    return inserted;
+    await recomputeAnomaliesAndAlerts(profileId, true, targetDemo);
+    return { inserted, skippedDuplicates };
   } catch (error) {
     dbError('bulkImportTransactions failed:', error);
   }
@@ -460,7 +642,7 @@ export async function updateTransaction(
       });
     }
 
-    await recomputeAnomaliesAndAlerts(profileId, false);
+    await recomputeAnomaliesAndAlerts(profileId, false, existing.isDemo);
     const [fresh] = await db
       .select()
       .from(transactions)
@@ -478,7 +660,7 @@ export async function deleteTransaction(profileId: number, txId: number) {
       .where(and(eq(transactions.id, txId), eq(transactions.profileId, profileId)))
       .returning();
     if (deleted.length > 0) {
-      await recomputeAnomaliesAndAlerts(profileId, false);
+      await recomputeAnomaliesAndAlerts(profileId, false, deleted[0].isDemo);
     }
     return deleted[0] ?? null;
   } catch (error) {
@@ -488,6 +670,7 @@ export async function deleteTransaction(profileId: number, txId: number) {
 
 async function checkBudgetThresholds(profileId: number, month: string) {
   try {
+    const prefs = await getOrCreatePreferences(profileId);
     const monthBudgets = await db
       .select()
       .from(budgets)
@@ -501,6 +684,7 @@ async function checkBudgetThresholds(profileId: number, month: string) {
       .where(
         and(
           eq(transactions.profileId, profileId),
+          eq(transactions.isDemo, prefs.demoModeEnabled),
           eq(transactions.type, 'expense'),
           gte(transactions.date, `${month}-01`),
           lte(transactions.date, `${month}-31`),
@@ -532,12 +716,13 @@ async function checkBudgetThresholds(profileId: number, month: string) {
       }
     }
   } catch (error) {
-    console.error('Budget threshold check warning:', error);
+    console.error('Budget threshold check warning:', error instanceof Error ? error.message : 'Unknown error');
   }
 }
 
 export async function getBudgetsForProfile(profileId: number, month?: string) {
   try {
+    const prefs = await getOrCreatePreferences(profileId);
     const targetMonth = month || new Date().toISOString().slice(0, 7);
     const rows = await db
       .select()
@@ -550,6 +735,7 @@ export async function getBudgetsForProfile(profileId: number, month?: string) {
       .where(
         and(
           eq(transactions.profileId, profileId),
+          eq(transactions.isDemo, prefs.demoModeEnabled),
           eq(transactions.type, 'expense'),
           gte(transactions.date, `${targetMonth}-01`),
           lte(transactions.date, `${targetMonth}-31`),
@@ -631,10 +817,11 @@ export async function deleteBudget(profileId: number, budgetId: number) {
 
 export async function getGoalsForProfile(profileId: number) {
   try {
+    const prefs = await getOrCreatePreferences(profileId);
     const rows = await db
       .select()
       .from(savingsGoals)
-      .where(eq(savingsGoals.profileId, profileId))
+      .where(and(eq(savingsGoals.profileId, profileId), eq(savingsGoals.isDemo, prefs.demoModeEnabled)))
       .orderBy(desc(savingsGoals.createdAt));
 
     return rows.map((g) => ({
@@ -655,9 +842,12 @@ export async function createGoal(
     currentAmount: number;
     deadline: string;
     category: string;
+    isDemo?: boolean;
   },
 ) {
   try {
+    const prefs = await getOrCreatePreferences(profileId);
+    const isDemo = input.isDemo ?? prefs.demoModeEnabled;
     const status = input.currentAmount >= input.targetAmount ? 'completed' : 'active';
     const [created] = await db
       .insert(savingsGoals)
@@ -669,8 +859,18 @@ export async function createGoal(
         deadline: input.deadline,
         category: input.category,
         status,
+        isDemo,
       })
       .returning();
+
+    if (input.currentAmount > 0) {
+      await db.insert(savingsContributions).values({
+        goalId: created.id,
+        profileId,
+        amount: input.currentAmount.toFixed(2),
+        note: 'Initial starting balance',
+      });
+    }
 
     if (status === 'completed') {
       await db.insert(notifications).values({
@@ -680,7 +880,11 @@ export async function createGoal(
         type: 'goal',
       });
     }
-    return created;
+    return {
+      ...created,
+      targetAmount: Number(created.targetAmount),
+      currentAmount: Number(created.currentAmount),
+    };
   } catch (error) {
     dbError('createGoal failed:', error);
   }
@@ -730,9 +934,100 @@ export async function updateGoal(
         type: 'goal',
       });
     }
-    return updated;
+    return {
+      ...updated,
+      targetAmount: Number(updated.targetAmount),
+      currentAmount: Number(updated.currentAmount),
+    };
   } catch (error) {
     dbError('updateGoal failed:', error);
+  }
+}
+
+export async function getGoalContributions(profileId: number, goalId: number) {
+  try {
+    const [goal] = await db
+      .select()
+      .from(savingsGoals)
+      .where(and(eq(savingsGoals.id, goalId), eq(savingsGoals.profileId, profileId)))
+      .limit(1);
+    if (!goal) return null;
+
+    const rows = await db
+      .select()
+      .from(savingsContributions)
+      .where(and(eq(savingsContributions.goalId, goalId), eq(savingsContributions.profileId, profileId)))
+      .orderBy(desc(savingsContributions.contributedAt));
+
+    return rows.map((r) => ({
+      ...r,
+      amount: Number(r.amount),
+    }));
+  } catch (error) {
+    dbError('getGoalContributions failed:', error);
+  }
+}
+
+export async function addGoalContribution(
+  profileId: number,
+  goalId: number,
+  amount: number,
+  note = '',
+) {
+  try {
+    const [existing] = await db
+      .select()
+      .from(savingsGoals)
+      .where(and(eq(savingsGoals.id, goalId), eq(savingsGoals.profileId, profileId)))
+      .limit(1);
+    if (!existing) return null;
+
+    const [contribution] = await db
+      .insert(savingsContributions)
+      .values({
+        goalId,
+        profileId,
+        amount: amount.toFixed(2),
+        note: note.trim() || 'Savings contribution',
+      })
+      .returning();
+
+    const newCurrent = Number(existing.currentAmount) + amount;
+    const target = Number(existing.targetAmount);
+    const status = newCurrent >= target ? 'completed' : 'active';
+
+    const [updatedGoal] = await db
+      .update(savingsGoals)
+      .set({
+        currentAmount: newCurrent.toFixed(2),
+        status,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(savingsGoals.id, goalId), eq(savingsGoals.profileId, profileId)))
+      .returning();
+
+    if (existing.status !== 'completed' && status === 'completed') {
+      await db.insert(notifications).values({
+        profileId,
+        title: `Savings goal reached: ${updatedGoal.title}`,
+        message: `You hit 100% of your ${target.toLocaleString()} savings goal for ${updatedGoal.title}!`,
+        type: 'goal',
+      });
+    }
+
+    return {
+      goal: {
+        ...updatedGoal,
+        targetAmount: Number(updatedGoal.targetAmount),
+        currentAmount: Number(updatedGoal.currentAmount),
+      },
+      contribution: {
+        ...contribution,
+        amount: Number(contribution.amount),
+      },
+    };
+  } catch (error) {
+    dbError('addGoalContribution failed:', error);
   }
 }
 
@@ -775,7 +1070,6 @@ export async function getFullMlAnalysis(profileId: number) {
         anomalyReason: t.anomalyReason,
       }));
 
-    // Persist latest prediction & insight snapshot for user records
     if (!forecast.insufficientData) {
       const existingPred = await db
         .select()
@@ -945,14 +1239,29 @@ export async function appendChatMessage(
 
 export async function seedSampleDatasetForUser(profileId: number) {
   try {
-    const existing = await db
+    const existingReal = await db
       .select()
       .from(transactions)
-      .where(eq(transactions.profileId, profileId))
+      .where(and(eq(transactions.profileId, profileId), eq(transactions.isDemo, false)))
       .limit(1);
-    if (existing.length > 0) {
-      return { seeded: false, message: 'Account already has transaction records.' };
+    if (existingReal.length > 0) {
+      return {
+        seeded: false,
+        message: 'Account already has real transaction records. Demo mode stays isolated from live ledgers.',
+      };
     }
+
+    const existingDemo = await db
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.profileId, profileId), eq(transactions.isDemo, true)))
+      .limit(1);
+    if (existingDemo.length > 0) {
+      await updatePreferences(profileId, { demoModeEnabled: true });
+      return { seeded: true, count: 0, message: 'Demo environment enabled.' };
+    }
+
+    await updatePreferences(profileId, { demoModeEnabled: true });
 
     const now = new Date();
     const monthsBack = (offset: number, day: number) => {
@@ -999,7 +1308,6 @@ export async function seedSampleDatasetForUser(profileId: number) {
       }
     }
 
-    // Add one intentional high-value dining transaction in the current month for Isolation Forest verification
     sampleTxs.push({
       description: 'Fine Dining Team Celebration Dinner',
       amount: 6850,
@@ -1010,7 +1318,7 @@ export async function seedSampleDatasetForUser(profileId: number) {
       notes: 'Group celebration dinner',
     });
 
-    await bulkImportTransactions(profileId, sampleTxs);
+    await bulkImportTransactions(profileId, sampleTxs, { isDemo: true });
 
     const currentMonth = now.toISOString().slice(0, 7);
     await upsertBudget(profileId, { category: 'Food & Dining', monthlyLimit: 10000, month: currentMonth, alertThreshold: 80 });
@@ -1024,6 +1332,7 @@ export async function seedSampleDatasetForUser(profileId: number) {
       currentAmount: 25000,
       deadline: deadlineDate,
       category: 'Equipment',
+      isDemo: true,
     });
     await createGoal(profileId, {
       title: 'Emergency Reserve Fund',
@@ -1031,10 +1340,35 @@ export async function seedSampleDatasetForUser(profileId: number) {
       currentAmount: 132000,
       deadline: new Date(now.getFullYear() + 1, now.getMonth(), 1).toISOString().slice(0, 10),
       category: 'Safety Net',
+      isDemo: true,
     });
 
     return { seeded: true, count: sampleTxs.length };
   } catch (error) {
     dbError('seedSampleDatasetForUser failed:', error);
+  }
+}
+
+export async function clearDemoDataForUser(profileId: number) {
+  try {
+    const deletedTxs = await db
+      .delete(transactions)
+      .where(and(eq(transactions.profileId, profileId), eq(transactions.isDemo, true)))
+      .returning();
+
+    const deletedGoals = await db
+      .delete(savingsGoals)
+      .where(and(eq(savingsGoals.profileId, profileId), eq(savingsGoals.isDemo, true)))
+      .returning();
+
+    await updatePreferences(profileId, { demoModeEnabled: false });
+
+    return {
+      clearedTransactions: deletedTxs.length,
+      clearedGoals: deletedGoals.length,
+      demoModeEnabled: false,
+    };
+  } catch (error) {
+    dbError('clearDemoDataForUser failed:', error);
   }
 }

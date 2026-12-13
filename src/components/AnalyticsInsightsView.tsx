@@ -13,7 +13,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, BrainCircuit, Plus, ShieldAlert, Trash2, TrendingUp } from 'lucide-react';
+import { AlertTriangle, BrainCircuit, Plus, RefreshCw, ShieldAlert, Trash2, TrendingUp } from 'lucide-react';
 import { authFetch } from '../lib/firebase';
 import { formatCurrency, formatDateShort, formatMonthLabel } from '../lib/format';
 import type {
@@ -180,6 +180,186 @@ export const AnalyticsView: React.FC<{ currency: CurrencyCode }> = ({ currency }
   );
 };
 
+export const ForecastingView: React.FC<{ currency: CurrencyCode }> = ({ currency }) => {
+  const [forecast, setForecast] = useState<ForecastOutput | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    (async () => {
+      setLoading(true);
+      setError('');
+      try {
+        const res = await authFetch('/api/ml/analysis');
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || 'Failed to compute spending forecast');
+        setForecast(json.forecast);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to load expense forecast.');
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, []);
+
+  if (loading && !forecast) {
+    return <div className="p-8 text-sm text-slate-500">Computing time-series spending forecast...</div>;
+  }
+
+  if (error || !forecast) {
+    return <div className="p-6 text-sm text-red-600">{error || 'Forecast unavailable'}</div>;
+  }
+
+  const forecastChartData = [
+    ...forecast.historicalSeries.map((h) => ({
+      month: h.month,
+      actual: h.actual,
+      trend: h.trend,
+      predicted: null as number | null,
+    })),
+    ...(forecast.insufficientData
+      ? []
+      : [
+          {
+            month: forecast.targetMonth,
+            actual: null as number | null,
+            trend: forecast.predictedTotal,
+            predicted: forecast.predictedTotal,
+          },
+        ]),
+  ];
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="font-display text-xl font-bold text-[#101828] dark:text-white">
+          Predictive Expense Forecasting
+        </h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Hybrid Ordinary Least Squares (OLS) linear trend and Exponential Smoothing (alpha = 0.45) over historical monthly outflows
+        </p>
+      </div>
+
+      {!forecast.insufficientData && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Projected Spend ({formatMonthLabel(forecast.targetMonth)})
+            </p>
+            <p className="font-mono text-2xl font-bold text-[#101828] dark:text-white mt-1.5 tabular-nums">
+              {formatCurrency(forecast.predictedTotal, currency)}
+            </p>
+            <p className="text-xs text-slate-400 font-mono mt-1">
+              Range: {formatCurrency(forecast.lowerBound, currency)} – {formatCurrency(forecast.upperBound, currency)}
+            </p>
+          </div>
+
+          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Projected Income</p>
+            <p className="font-mono text-2xl font-bold text-[#101828] dark:text-white mt-1.5 tabular-nums">
+              {formatCurrency(forecast.predictedIncome, currency)}
+            </p>
+            <p className="text-xs text-slate-400 mt-1">Mean of active income months</p>
+          </div>
+
+          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Expected Net Savings</p>
+            <p
+              className={`font-mono text-2xl font-bold mt-1.5 tabular-nums ${
+                forecast.predictedSavings >= 0 ? 'text-[#16A34A]' : 'text-red-600 dark:text-red-400'
+              }`}
+            >
+              {formatCurrency(forecast.predictedSavings, currency)}
+            </p>
+            <p className="text-xs text-slate-400 mt-1">Projected income minus expenses</p>
+          </div>
+
+          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Model Confidence</p>
+            <p className="font-mono text-2xl font-bold text-[#2563EB] mt-1.5 tabular-nums">
+              {Math.round(forecast.confidence * 100)}%
+            </p>
+            <p className="text-xs text-slate-400 mt-1">
+              Based on {forecast.historicalMonthsCount} historical months
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
+        <div className="flex items-center gap-2 text-[#16A34A] text-xs font-semibold">
+          <TrendingUp className="w-4 h-4" />
+          <span>Historical Monthly Expenses vs {formatMonthLabel(forecast.targetMonth)} Projection</span>
+        </div>
+
+        {forecast.insufficientData ? (
+          <div className="p-6 rounded-lg bg-slate-50 dark:bg-slate-800/60 text-sm text-slate-600 dark:text-slate-300 space-y-1">
+            <p className="font-semibold text-[#101828] dark:text-white">
+              Insufficient Historical Data for Time-Series Forecasting
+            </p>
+            <p>
+              At least 2 distinct months of historical transactions are required to estimate an OLS regression trend and confidence interval. Currently found {forecast.historicalMonthsCount} month(s).
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-7 h-72">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={forecastChartData}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" opacity={0.4} />
+                  <XAxis dataKey="month" tickFormatter={formatMonthLabel} tick={{ fontSize: 12, fill: '#64748B' }} />
+                  <YAxis tick={{ fontSize: 12, fill: '#64748B' }} />
+                  <Tooltip
+                    formatter={(v) => formatCurrency(Number(v ?? 0), currency)}
+                    labelFormatter={(l) => formatMonthLabel(String(l))}
+                  />
+                  <Bar dataKey="actual" name="Historical Spend" fill="#2563EB" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="predicted" name="Forecasted Spend" fill="#16A34A" radius={[4, 4, 0, 0]} />
+                  <Line type="monotone" dataKey="trend" name="OLS Trend" stroke="#F59E0B" strokeWidth={2} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+            <div className="lg:col-span-5 overflow-y-auto max-h-72 border border-slate-200 dark:border-slate-800 rounded-lg">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800 text-slate-500">
+                  <tr>
+                    <th className="text-left px-3 py-2.5">Category</th>
+                    <th className="text-right px-3 py-2.5">Last Month</th>
+                    <th className="text-right px-3 py-2.5">Predicted</th>
+                    <th className="text-right px-3 py-2.5">Delta</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {forecast.categoryBreakdown.map((c) => (
+                    <tr key={c.category}>
+                      <td className="px-3 py-2.5 font-medium text-[#101828] dark:text-slate-200">
+                        {c.category}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-500">
+                        {formatCurrency(c.lastMonth, currency)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums font-semibold">
+                        {formatCurrency(c.predicted, currency)}
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 text-right font-mono tabular-nums ${
+                          c.changePct > 0 ? 'text-amber-600' : 'text-[#16A34A]'
+                        }`}
+                      >
+                        {c.changePct > 0 ? `+${c.changePct}%` : `${c.changePct}%`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: CategoryItem[] }> = ({
   currency,
   categories,
@@ -191,6 +371,8 @@ export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: Cate
   const [sampleCat, setSampleCat] = useState('Food & Dining');
   const [sampleType, setSampleType] = useState<'expense' | 'income'>('expense');
   const [addingSample, setAddingSample] = useState(false);
+  const [retraining, setRetraining] = useState(false);
+  const [retrainNotice, setRetrainNotice] = useState('');
 
   const loadAnalysis = async () => {
     setLoading(true);
@@ -233,6 +415,24 @@ export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: Cate
     }
   };
 
+  const handleRetrain = async () => {
+    setRetraining(true);
+    setRetrainNotice('');
+    try {
+      const res = await authFetch('/api/ml/retrain', { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Retraining failed');
+      setRetrainNotice(
+        `Retrained TF-IDF + Multinomial Naive Bayes on ${json.evaluation.totalSamples} samples (${json.userSamplesCount} user corrections). 5-fold CV accuracy: ${(json.evaluation.accuracy * 100).toFixed(1)}%.`,
+      );
+      await loadAnalysis();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to retrain model.');
+    } finally {
+      setRetraining(false);
+    }
+  };
+
   const handleDeleteSample = async (id: number) => {
     await authFetch(`/api/ml/training-samples/${id}`, { method: 'DELETE' });
     await loadAnalysis();
@@ -254,37 +454,18 @@ export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: Cate
     { metric: 'Savings Rate', pct: Math.max(0, analysis.clusters.featureVector.savingsRate) },
   ];
 
-  const forecastChartData = [
-    ...analysis.forecast.historicalSeries.map((h) => ({
-      month: h.month,
-      actual: h.actual,
-      trend: h.trend,
-      predicted: null as number | null,
-    })),
-    ...(analysis.forecast.insufficientData
-      ? []
-      : [
-          {
-            month: analysis.forecast.targetMonth,
-            actual: null as number | null,
-            trend: analysis.forecast.predictedTotal,
-            predicted: analysis.forecast.predictedTotal,
-          },
-        ]),
-  ];
-
   return (
     <div className="space-y-6">
       <div>
         <h2 className="font-display text-xl font-bold text-[#101828] dark:text-white">
-          AI & Machine Learning Intelligence
+          AI & Machine Learning Insights
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          K-Means behavioral clustering, Isolation Forest anomaly detection, time-series forecasting, and Naive Bayes model evaluation
+          K-Means behavioral clustering, Isolation Forest unusual transaction detection, and explicit Naive Bayes retraining evaluation
         </p>
       </div>
 
-      {/* Module 5: K-Means Spending Clustering */}
+      {/* K-Means Spending Clustering */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-5 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
           <div className="flex items-center gap-2 text-[#2563EB] text-xs font-semibold">
@@ -323,100 +504,7 @@ export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: Cate
         </div>
       </div>
 
-      {/* Module 7: Time-Series Expense Forecasting */}
-      <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2 text-[#16A34A] text-xs font-semibold mb-1">
-              <TrendingUp className="w-4 h-4" />
-              <span>Expense Forecasting (OLS Regression + Exponential Smoothing)</span>
-            </div>
-            <h3 className="font-display text-lg font-bold text-[#101828] dark:text-white">
-              Projected Spend for {formatMonthLabel(analysis.forecast.targetMonth)}
-            </h3>
-          </div>
-          {!analysis.forecast.insufficientData && (
-            <div className="flex flex-wrap gap-6 text-right">
-              <div>
-                <p className="text-xs text-slate-500">Expected Expenses</p>
-                <p className="font-mono text-lg font-bold text-[#101828] dark:text-white tabular-nums">
-                  {formatCurrency(analysis.forecast.predictedTotal, currency)}
-                </p>
-                <p className="text-xs text-slate-400 font-mono">
-                  {formatCurrency(analysis.forecast.lowerBound, currency)} –{' '}
-                  {formatCurrency(analysis.forecast.upperBound, currency)}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">Expected Savings</p>
-                <p className="font-mono text-lg font-bold text-[#16A34A] tabular-nums">
-                  {formatCurrency(analysis.forecast.predictedSavings, currency)}
-                </p>
-                <p className="text-xs text-slate-400 font-mono">
-                  {Math.round(analysis.forecast.confidence * 100)}% model confidence
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {analysis.forecast.insufficientData ? (
-          <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-800/60 text-sm text-slate-600 dark:text-slate-300">
-            At least 2 months of historical transactions are required for reliable time-series trend forecasting. Currently found {analysis.forecast.historicalMonthsCount} month(s).
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <div className="lg:col-span-7 h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={forecastChartData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" opacity={0.4} />
-                  <XAxis dataKey="month" tickFormatter={formatMonthLabel} tick={{ fontSize: 12, fill: '#64748B' }} />
-                  <YAxis tick={{ fontSize: 12, fill: '#64748B' }} />
-                  <Tooltip
-                    formatter={(v) => formatCurrency(Number(v ?? 0), currency)}
-                    labelFormatter={(l) => formatMonthLabel(String(l))}
-                  />
-                  <Bar dataKey="actual" name="Historical Spend" fill="#2563EB" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="predicted" name="Forecasted Spend" fill="#16A34A" radius={[4, 4, 0, 0]} />
-                  <Line type="monotone" dataKey="trend" name="OLS Trend" stroke="#F59E0B" strokeWidth={2} />
-                </ComposedChart>
-              </ResponsiveContainer>
-            </div>
-            <div className="lg:col-span-5 overflow-y-auto max-h-64 border border-slate-200 dark:border-slate-800 rounded-lg">
-              <table className="w-full text-xs">
-                <thead className="bg-slate-50 dark:bg-slate-800 text-slate-500">
-                  <tr>
-                    <th className="text-left px-3 py-2">Category</th>
-                    <th className="text-right px-3 py-2">Predicted</th>
-                    <th className="text-right px-3 py-2">Delta</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {analysis.forecast.categoryBreakdown.map((c) => (
-                    <tr key={c.category}>
-                      <td className="px-3 py-2 font-medium text-[#101828] dark:text-slate-200">
-                        {c.category}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono tabular-nums">
-                        {formatCurrency(c.predicted, currency)}
-                      </td>
-                      <td
-                        className={`px-3 py-2 text-right font-mono tabular-nums ${
-                          c.changePct > 0 ? 'text-amber-600' : 'text-[#16A34A]'
-                        }`}
-                      >
-                        {c.changePct > 0 ? `+${c.changePct}%` : `${c.changePct}%`}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Module 6: Isolation Forest Unusual Transaction Detection */}
+      {/* Isolation Forest Unusual Transaction Detection */}
       <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
@@ -467,10 +555,10 @@ export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: Cate
         )}
       </div>
 
-      {/* Module 4: Model Evaluation & Training Dataset Management */}
+      {/* Model Evaluation, Retraining & Training Dataset Management */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h3 className="font-display text-base font-semibold text-[#101828] dark:text-white">
                 Auto-Categorization Model Evaluation ({analysis.evaluation.folds}-Fold CV)
@@ -479,15 +567,32 @@ export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: Cate
                 TF-IDF + Multinomial Naive Bayes evaluated across {analysis.evaluation.totalSamples} labeled records
               </p>
             </div>
-            <div className="text-right font-mono text-xs">
-              <div className="font-semibold text-[#16A34A]">
-                Accuracy: {(analysis.evaluation.accuracy * 100).toFixed(1)}%
+            <div className="flex items-center gap-4">
+              <div className="text-right font-mono text-xs">
+                <div className="font-semibold text-[#16A34A]">
+                  Accuracy: {(analysis.evaluation.accuracy * 100).toFixed(1)}%
+                </div>
+                <div className="text-slate-500">
+                  Macro-F1: {(analysis.evaluation.macroF1 * 100).toFixed(1)}%
+                </div>
               </div>
-              <div className="text-slate-500">
-                Macro-F1: {(analysis.evaluation.macroF1 * 100).toFixed(1)}%
-              </div>
+              <button
+                type="button"
+                onClick={handleRetrain}
+                disabled={retraining}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[#101828] dark:text-white rounded-lg cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${retraining ? 'animate-spin' : ''}`} />
+                <span>{retraining ? 'Retraining...' : 'Retrain & Evaluate'}</span>
+              </button>
             </div>
           </div>
+
+          {retrainNotice && (
+            <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-700 dark:text-emerald-300">
+              {retrainNotice}
+            </div>
+          )}
 
           <div className="max-h-64 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg">
             <table className="w-full text-xs">
@@ -520,10 +625,10 @@ export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: Cate
         <div className="lg:col-span-5 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
           <div>
             <h3 className="font-display text-base font-semibold text-[#101828] dark:text-white">
-              Custom Training Dataset Manager
+              Training Dataset Corrections
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Teach the classifier merchant-specific descriptions stored in PostgreSQL
+              Corrected descriptions saved in PostgreSQL are incorporated when you retrain the classifier.
             </p>
           </div>
 
@@ -565,7 +670,7 @@ export const AiInsightsView: React.FC<{ currency: CurrencyCode; categories: Cate
               className="w-full inline-flex items-center justify-center gap-1.5 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-blue-700 text-white rounded-lg cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>{addingSample ? 'Adding...' : 'Add Training Example'}</span>
+              <span>{addingSample ? 'Adding...' : 'Save Training Example'}</span>
             </button>
           </form>
 

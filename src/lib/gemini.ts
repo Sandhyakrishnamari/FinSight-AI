@@ -113,3 +113,37 @@ Include: (1) cash-flow & savings summary, (2) category concentration observation
 
   return response.text?.trim() || 'Monthly summary generated from your verified ledger records.';
 }
+
+export async function generateAnnualReportNarrative(params: {
+  year: string;
+  currency: string;
+  income: number;
+  expenses: number;
+  savings: number;
+  topCategories: Array<{ category: string; amount: number }>;
+  peakMonth: string | null;
+  anomaliesCount: number;
+}): Promise<string> {
+  const ai = getGeminiClient();
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: `Write a concise, executive 3-paragraph annual financial review for ${params.year} based strictly on these real figures:
+- Currency: ${params.currency}
+- Annual Income: ${params.income}
+- Annual Expenses: ${params.expenses}
+- Annual Net Savings: ${params.savings}
+- Peak Spending Month: ${params.peakMonth ?? 'N/A'}
+- Top Annual Categories: ${JSON.stringify(params.topCategories)}
+- Unusual Transactions Flagged: ${params.anomaliesCount}
+
+Include: (1) full-year cash-flow and savings rate assessment, (2) category concentration observations, and (3) 2 practical educational recommendations for the upcoming year.`,
+    config: {
+      systemInstruction:
+        'You are a concise financial analyst writing an executive annual report summary. Use plain prose with exact figures from the prompt and never fabricate numbers.',
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    },
+  });
+
+  return response.text?.trim() || 'Annual summary generated from your verified ledger records.';
+}

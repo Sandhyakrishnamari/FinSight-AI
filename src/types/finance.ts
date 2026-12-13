@@ -14,6 +14,14 @@ export interface UserProfile {
   createdAt: string;
 }
 
+export interface UserPreferences {
+  id: number;
+  profileId: number;
+  defaultPeriod: string;
+  demoModeEnabled: boolean;
+  updatedAt: string;
+}
+
 export interface CategoryItem {
   id: number;
   profileId: number | null;
@@ -39,6 +47,7 @@ export interface TransactionItem {
   date: string;
   paymentMethod: string;
   notes: string;
+  isDemo?: boolean;
   createdAt: string;
 }
 
@@ -120,6 +129,39 @@ export interface SavingsGoalItem {
   deadline: string;
   category: string;
   status: 'active' | 'completed';
+  isDemo?: boolean;
+}
+
+export interface SavingsContributionItem {
+  id: number;
+  goalId: number;
+  profileId: number;
+  amount: number;
+  note: string;
+  contributedAt: string;
+}
+
+export interface AnnualReportData {
+  year: string;
+  currency: CurrencyCode;
+  totalIncome: number;
+  totalExpenses: number;
+  totalSavings: number;
+  savingsRatePct: number;
+  highestCategory: { category: string; amount: number; sharePct: number } | null;
+  peakSpendingMonth: { month: string; income: number; expenses: number; savings: number } | null;
+  monthlySeries: Array<{ month: string; income: number; expenses: number; savings: number }>;
+  categoryBreakdown: Array<{ category: string; amount: number; sharePct: number }>;
+  unusualTransactions: Array<{
+    id: number;
+    description: string;
+    amount: number;
+    category: string;
+    date: string;
+    anomalyScore: number;
+  }>;
+  transactions: TransactionItem[];
+  aiSummary: string;
 }
 
 export interface NotificationItem {
@@ -155,6 +197,7 @@ export type AppView =
   | 'transactions'
   | 'analytics'
   | 'insights'
+  | 'forecasting'
   | 'assistant'
   | 'budgets'
   | 'goals'

@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bell,
   BrainCircuit,
+  Database,
   FileText,
   LayoutDashboard,
   LogOut,
@@ -15,6 +16,7 @@ import {
   Settings,
   Sun,
   Target,
+  TrendingUp,
   User,
   X,
 } from 'lucide-react';
@@ -23,7 +25,7 @@ import { LandingPage } from './components/LandingPage';
 import { AuthViews } from './components/AuthViews';
 import { DashboardView } from './components/DashboardView';
 import { TransactionsView } from './components/TransactionsView';
-import { AiInsightsView, AnalyticsView } from './components/AnalyticsInsightsView';
+import { AiInsightsView, AnalyticsView, ForecastingView } from './components/AnalyticsInsightsView';
 import { AssistantView } from './components/AssistantView';
 import {
   BudgetsView,
@@ -39,6 +41,7 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: React.ComponentType<{
   { id: 'transactions', label: 'Transactions', icon: Receipt },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
   { id: 'insights', label: 'AI Insights', icon: BrainCircuit },
+  { id: 'forecasting', label: 'Forecasting', icon: TrendingUp },
   { id: 'assistant', label: 'AI Assistant', icon: MessageSquareText },
   { id: 'budgets', label: 'Budgets', icon: PiggyBank },
   { id: 'goals', label: 'Savings Goals', icon: Target },
@@ -54,6 +57,8 @@ export default function App() {
   const [view, setView] = useState<AppView>('landing');
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [categories, setCategories] = useState<CategoryItem[]>([]);
+  const [demoMode, setDemoMode] = useState(false);
+  const [exitingDemo, setExitingDemo] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -86,6 +91,7 @@ export default function App() {
       if (!user) {
         setProfile(null);
         setCategories([]);
+        setDemoMode(false);
       }
     });
     return () => unsub();
@@ -102,6 +108,7 @@ export default function App() {
         const pJson = await profRes.json();
         setProfile(pJson.profile);
         setCategories(pJson.categories || []);
+        setDemoMode(Boolean(pJson.preferences?.demoModeEnabled));
       }
       if (notifRes.ok) {
         const nJson = await notifRes.json();
@@ -119,12 +126,26 @@ export default function App() {
     }
   }, [firebaseUser, refreshTrigger]);
 
+  const handleExitDemo = async () => {
+    setExitingDemo(true);
+    try {
+      const res = await authFetch('/api/demo/clear', { method: 'POST' });
+      if (res.ok) {
+        setDemoMode(false);
+        setRefreshTrigger((n) => n + 1);
+      }
+    } finally {
+      setExitingDemo(false);
+    }
+  };
+
   const handleNavigate = (next: AppView) => {
     const protectedViews: AppView[] = [
       'dashboard',
       'transactions',
       'analytics',
       'insights',
+      'forecasting',
       'assistant',
       'budgets',
       'goals',
@@ -336,6 +357,25 @@ export default function App() {
           </div>
         </header>
 
+        {demoMode && (
+          <div className="px-4 sm:px-8 py-2.5 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
+              <Database className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                <strong>Demo Environment Active</strong> · Viewing isolated 6-month sample records. Real personal records are kept strictly separate.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={exitingDemo}
+              onClick={handleExitDemo}
+              className="px-3 py-1 text-xs font-semibold rounded-md bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-60 self-start sm:self-auto cursor-pointer"
+            >
+              {exitingDemo ? 'Clearing...' : 'Exit Demo & Clear Sample Data'}
+            </button>
+          </div>
+        )}
+
         <main className="flex-1 p-4 sm:p-8 max-w-7xl w-full mx-auto">
           {view === 'dashboard' && (
             <DashboardView
@@ -354,6 +394,7 @@ export default function App() {
           )}
           {view === 'analytics' && <AnalyticsView currency={currency} />}
           {view === 'insights' && <AiInsightsView currency={currency} categories={categories} />}
+          {view === 'forecasting' && <ForecastingView currency={currency} />}
           {view === 'assistant' && <AssistantView />}
           {view === 'budgets' && (
             <BudgetsView

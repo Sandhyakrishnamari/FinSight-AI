@@ -3,6 +3,7 @@ import { readSheet } from 'read-excel-file/browser';
 import {
   AlertTriangle,
   BrainCircuit,
+  Download,
   Edit3,
   FileSpreadsheet,
   Plus,
@@ -112,6 +113,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   const [formMethod, setFormMethod] = useState('UPI');
   const [formNotes, setFormNotes] = useState('');
   const [saving, setSaving] = useState(false);
+  const [duplicateWarning, setDuplicateWarning] = useState('');
 
   // Live ML Prediction state
   const [mlPrediction, setMlPrediction] = useState<{
@@ -187,6 +189,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     setFormDate(new Date().toISOString().slice(0, 10));
     setFormMethod('UPI');
     setFormNotes('');
+    setDuplicateWarning('');
     setMlPrediction(null);
     setModalOpen(true);
   };
@@ -200,15 +203,16 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     setFormDate(tx.date);
     setFormMethod(tx.paymentMethod);
     setFormNotes(tx.notes || '');
+    setDuplicateWarning('');
     setMlPrediction(null);
     setModalOpen(true);
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitTransaction = async (allowDuplicate = false) => {
     setSaving(true);
     setError('');
     setSuccessMsg('');
+    setDuplicateWarning('');
     try {
       const payload = {
         description: formDesc.trim(),
@@ -218,6 +222,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         date: formDate,
         paymentMethod: formMethod,
         notes: formNotes.trim(),
+        allowDuplicate,
       };
 
       const res = editingTx
@@ -231,6 +236,10 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
           });
 
       const json = await res.json();
+      if (res.status === 409 && json.code === 'DUPLICATE_TRANSACTION') {
+        setDuplicateWarning(json.error || 'A matching transaction already exists.');
+        return;
+      }
       if (!res.ok) throw new Error(json.error || 'Could not save transaction');
 
       setModalOpen(false);
@@ -246,6 +255,11 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitTransaction(false);
   };
 
   const handleDelete = async (id: number) => {
@@ -341,7 +355,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Import failed');
-      setSuccessMsg(`Imported ${json.importedCount} transactions with ML categorization.`);
+      const skippedNote =
+        json.skippedDuplicates > 0 ? ` (${json.skippedDuplicates} duplicate row(s) skipped)` : '';
+      setSuccessMsg(`Imported ${json.importedCount} transactions with ML categorization${skippedNote}.`);
       setImportPreview([]);
       onDataChanged();
       await loadTransactions();
@@ -350,6 +366,32 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     } finally {
       setImporting(false);
     }
+  };
+
+  const exportTransactionsCsv = () => {
+    if (rows.length === 0) return;
+    const headers = ['Date', 'Description', 'Type', 'Category', 'Payment Method', 'Amount', 'Notes'];
+    const lines = [
+      headers.join(','),
+      ...rows.map((t) =>
+        [
+          t.date,
+          `"${t.description.replace(/"/g, '""')}"`,
+          t.type,
+          `"${t.category}"`,
+          `"${t.paymentMethod}"`,
+          t.amount.toFixed(2),
+          `"${(t.notes || '').replace(/"/g, '""')}"`,
+        ].join(','),
+      ),
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `FinSight_Transactions_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const filteredCategories = categories.filter((c) => c.type === formType);
@@ -375,6 +417,15 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
             onChange={handleFileChange}
             className="hidden"
           />
+          <button
+            type="button"
+            onClick={exportTransactionsCsv}
+            disabled={rows.length === 0}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[#101828] dark:text-white hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg disabled:opacity-50 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export CSV</span>
+          </button>
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
@@ -786,6 +837,29 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#101828] dark:text-white"
                 />
               </div>
+
+              {duplicateWarning && (
+                <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300 space-y-2.5">
+                  <p className="font-medium">{duplicateWarning}</p>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDuplicateWarning('')}
+                      className="px-3 py-1.5 rounded-md border border-amber-300 dark:border-amber-800 font-medium cursor-pointer"
+                    >
+                      Review Entry
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => submitTransaction(true)}
+                      className="px-3 py-1.5 rounded-md bg-amber-600 text-white font-semibold cursor-pointer"
+                    >
+                      Save Anyway
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="flex justify-end gap-3 pt-2">
                 <button

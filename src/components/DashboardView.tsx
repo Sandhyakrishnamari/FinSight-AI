@@ -360,7 +360,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => onNavigate('insights')}
+            onClick={() => onNavigate('forecasting')}
             className="text-xs font-semibold text-[#2563EB] hover:underline cursor-pointer"
           >
             Forecast
